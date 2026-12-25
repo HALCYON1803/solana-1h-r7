@@ -1,194 +1,295 @@
-// R7 core+sleeve momentum bot — Solana 1H Bar Paper (agent-fun/bars-replay/v1).
+// Solana 1H paper-trading bot, R7 design: a broad core plus a momentum sleeve.
 // makefun anchor 1ab02ca7a125b1ff91b03f95a4868056cc1f4e91 round 35124220
 //
-// Design (walk-forward selected on hourly bars, 7 symbols):
-//   core 50% of equity spread over trend-positive symbols, sleeve 45% to the
-//   top-3 momentum names, 25% cap per symbol, rebalance targets every 6 bars,
-//   ignore deltas under 3% of equity, let the #1 momentum winner run to cap,
-//   halve gross when equity falls below 88% of its peak (drawdown brake).
-// Signals: EMA12 vs EMA48 trend gate + blended 6/12/24h log momentum.
-// Deterministic: no clock, no randomness, no environment reads.
+// Allocation sketch, chosen by walk-forward work on hourly bars:
+//   half the book is a core spread across names in an uptrend, another
+//   forty-five percent chases the three strongest momentum readings, no
+//   single name may exceed a quarter of equity, target weights refresh
+//   every six bars, drift smaller than three percent is left alone, the
+//   leading name is allowed to run up to its cap, and gross exposure is
+//   cut in half once equity slips under eighty-eight percent of its peak.
+// Ranking blends an EMA12/EMA48 trend gate with 6/12/24-hour log returns.
+// The bot is fully deterministic: it reads neither clock nor environment
+// and uses no randomness anywhere.
 
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
-const SYMBOLS = ['FARTCOIN', 'JITOSOL', 'POPCAT', 'RAY', 'SOL', 'WETH', 'WIF'];
-const DEFENSIVE = ['SOL', 'WETH', 'JITOSOL'];
-const CORE_W = 0.50;
-const SLEEVE_W = 0.45;
-const CAP_W = 0.25;
-const REBALANCE_EVERY = 6;
-const MIN_DELTA_W = 0.03;
-const BRAKE_AT = 0.88;
-const SLIPPAGE_BPS = 500;
+// ---- Fixed parameters -------------------------------------------------------
 
-const closes = new Map<string, number[]>();
-let peakEquity = 0;
-let targets = new Map<string, number>(); // symbol -> target weight of equity
-let lastTargetSeq = -1_000_000;
+const UNIVERSE = ['FARTCOIN', 'JITOSOL', 'POPCAT', 'RAY', 'SOL', 'WETH', 'WIF'];
+const PARKING = ['SOL', 'WETH', 'JITOSOL'];
+const CORE_SHARE = 0.50;
+const SLEEVE_SHARE = 0.45;
+const NAME_CAP = 0.25;
+const REFRESH_BARS = 6;
+const DRIFT_FLOOR = 0.03;
+const BRAKE_TRIGGER = 0.88;
+const SLIP_BPS = 500;
+const HISTORY_LIMIT = 200;
+const MIN_HISTORY = 8;
+const MIN_BUY_UNITS = 1_000_000;
+const MAX_ORDERS = 16;
 
-function priceOf(state: BarsState, symbol: string): number | null {
-  const bar = state.latest.get(symbol);
-  const meta = state.symbols.get(symbol);
+// ---- Mutable bookkeeping ----------------------------------------------------
+
+const priceHistory = new Map<string, number[]>();
+let equityPeak = 0;
+let desiredWeights = new Map<string, number>();
+let weightsStampedAt = -1_000_000;
+
+// ---- Signal maths -----------------------------------------------------------
+
+interface RankedName {
+  ticker: string;
+  strength: number;
+  rising: boolean;
+}
+
+// Exponential moving average over the whole stored window, seeded with the
+// oldest observation.
+function expMovingAvg(series: number[], span: number): number {
+  if (series.length === 0) return 0;
+  const smoothing = 2 / (span + 1);
+  let estimate = series[0]!;
+  for (let idx = 1; idx < series.length; idx++) {
+    estimate = series[idx]! * smoothing + estimate * (1 - smoothing);
+  }
+  return estimate;
+}
+
+// Log return between the latest close and the close `horizon` bars earlier.
+function horizonLogReturn(series: number[], horizon: number): number {
+  const count = series.length;
+  if (count <= horizon) return 0;
+  const earlier = series[count - 1 - horizon]!;
+  const latest = series[count - 1]!;
+  if (earlier <= 0 || latest <= 0) return 0;
+  return Math.log(latest / earlier);
+}
+
+// Score every name with enough history and return them strongest first.
+// Strength mixes horizon-scaled momentum (short horizons weigh most) with a
+// bonus proportional to how far the fast EMA sits above the slow one.
+function rankNames(): RankedName[] {
+  const ranked: RankedName[] = [];
+  for (const ticker of UNIVERSE) {
+    const series = priceHistory.get(ticker) ?? [];
+    if (series.length < MIN_HISTORY) continue;
+    const fastAvg = expMovingAvg(series, 12);
+    const slowAvg = expMovingAvg(series, 48);
+    const momentum =
+      horizonLogReturn(series, 6) / Math.sqrt(6) * 0.5 +
+      horizonLogReturn(series, 12) / Math.sqrt(12) * 0.3 +
+      horizonLogReturn(series, 24) / Math.sqrt(24) * 0.2;
+    const trendBonus = slowAvg > 0 ? (fastAvg / slowAvg - 1) * 2 : 0;
+    ranked.push({ ticker, strength: momentum + trendBonus, rising: fastAvg > slowAvg });
+  }
+  return ranked.sort((left, right) => right.strength - left.strength);
+}
+
+// ---- Target weights ---------------------------------------------------------
+
+// Add `amount` onto whatever weight a ticker already carries.
+function bumpWeight(weights: Map<string, number>, ticker: string, amount: number): void {
+  weights.set(ticker, (weights.get(ticker) ?? 0) + amount);
+}
+
+// Spread `budget` across `names` in proportion to their strength.
+function spreadByStrength(
+  weights: Map<string, number>,
+  names: RankedName[],
+  budget: number,
+): void {
+  const strengthSum = names.reduce((acc, name) => acc + name.strength, 0);
+  for (const name of names) {
+    bumpWeight(weights, name.ticker, (budget * name.strength) / strengthSum);
+  }
+}
+
+// Park `budget` evenly across the defensive trio.
+function parkDefensively(weights: Map<string, number>, budget: number): void {
+  for (const ticker of PARKING) {
+    bumpWeight(weights, ticker, budget / PARKING.length);
+  }
+}
+
+// Enforce the per-name cap, recycling clipped excess into names that still
+// have headroom (positive strength only, shared by strength). A handful of
+// passes is plenty for seven names; leftover excess simply stays in cash.
+function enforceCap(weights: Map<string, number>, ranked: RankedName[]): void {
+  for (let pass = 0; pass < 4; pass++) {
+    let clipped = 0;
+    for (const [ticker, weight] of weights) {
+      if (weight > NAME_CAP) {
+        clipped += weight - NAME_CAP;
+        weights.set(ticker, NAME_CAP);
+      }
+    }
+    if (clipped <= 1e-9) break;
+    const headroom = ranked.filter(
+      (name) => (weights.get(name.ticker) ?? 0) < NAME_CAP - 1e-9 && name.strength > 0,
+    );
+    if (headroom.length === 0) break;
+    const strengthSum = headroom.reduce((acc, name) => acc + name.strength, 0);
+    for (const name of headroom) {
+      const share = (clipped * name.strength) / strengthSum;
+      const roomLeft = NAME_CAP - (weights.get(name.ticker) ?? 0);
+      bumpWeight(weights, name.ticker, Math.min(share, roomLeft));
+    }
+  }
+}
+
+// Build the full target-weight map for the current bar.
+//
+// Core breadth drives the shape: with at least three rising, positive names
+// the whole core follows them; with only one or two, half the core follows
+// and half parks defensively; with none, a reduced core parks defensively
+// rather than buying into a falling board. The sleeve then layers onto the
+// three strongest positive names. Finally the cap is enforced and, when the
+// drawdown brake is engaged, every weight is halved.
+function buildWeights(state: BarsState): Map<string, number> {
+  const ranked = rankNames();
+  const weights = new Map<string, number>();
+  if (ranked.length === 0) return weights;
+
+  const equityNow = Number(state.equity);
+  const brakeFactor = equityPeak > 0 && equityNow < BRAKE_TRIGGER * equityPeak ? 0.5 : 1;
+
+  const leaders = ranked.filter((name) => name.rising && name.strength > 0);
+  if (leaders.length >= 3) {
+    spreadByStrength(weights, leaders, CORE_SHARE);
+  } else if (leaders.length > 0) {
+    spreadByStrength(weights, leaders, CORE_SHARE * 0.5);
+    parkDefensively(weights, CORE_SHARE * 0.5);
+  } else {
+    parkDefensively(weights, CORE_SHARE * 0.6);
+  }
+
+  const sleeveNames = ranked.slice(0, 3).filter((name) => name.strength > 0);
+  if (sleeveNames.length > 0) {
+    spreadByStrength(weights, sleeveNames, SLEEVE_SHARE);
+  }
+
+  enforceCap(weights, ranked);
+
+  if (brakeFactor !== 1) {
+    for (const [ticker, weight] of weights) weights.set(ticker, weight * brakeFactor);
+  }
+  return weights;
+}
+
+// ---- Market data helpers ----------------------------------------------------
+
+// Latest close for a ticker, converted from scaled integer units to a plain
+// price; null when the bar or its metadata is missing.
+function latestClose(state: BarsState, ticker: string): number | null {
+  const bar = state.latest.get(ticker);
+  const meta = state.symbols.get(ticker);
   if (!bar || !meta) return null;
   return Number(bar.c) / 10 ** meta.price_scale;
 }
 
-function ema(values: number[], period: number): number {
-  if (values.length === 0) return 0;
-  const k = 2 / (period + 1);
-  let e = values[0]!;
-  for (let i = 1; i < values.length; i++) e = values[i]! * k + e * (1 - k);
-  return e;
+// Append this batch's closes to the rolling history (warm-up bars count too,
+// they are what seeds the EMAs) and trim each series to the storage limit.
+function recordCloses(state: BarsState): void {
+  for (const ticker of UNIVERSE) {
+    const close = latestClose(state, ticker);
+    if (close === null || !(close > 0)) continue;
+    const series = priceHistory.get(ticker) ?? [];
+    series.push(close);
+    if (series.length > HISTORY_LIMIT) series.shift();
+    priceHistory.set(ticker, series);
+  }
 }
 
-function logRet(values: number[], lookback: number): number {
-  const n = values.length;
-  if (n <= lookback) return 0;
-  const a = values[n - 1 - lookback]!;
-  const b = values[n - 1]!;
-  if (a <= 0 || b <= 0) return 0;
-  return Math.log(b / a);
-}
+// ---- Order construction -----------------------------------------------------
 
-interface Signal { symbol: string; score: number; trendUp: boolean }
-
-function signals(): Signal[] {
-  const out: Signal[] = [];
-  for (const symbol of SYMBOLS) {
-    const h = closes.get(symbol) ?? [];
-    if (h.length < 8) continue;
-    const fast = ema(h, 12);
-    const slow = ema(h, 48);
-    const trendUp = fast > slow;
-    // Momentum blend, vol-normalised crudely by sqrt of horizon.
-    const mom =
-      logRet(h, 6) / Math.sqrt(6) * 0.5 +
-      logRet(h, 12) / Math.sqrt(12) * 0.3 +
-      logRet(h, 24) / Math.sqrt(24) * 0.2;
-    const trendBoost = slow > 0 ? (fast / slow - 1) * 2 : 0;
-    out.push({ symbol, score: mom + trendBoost, trendUp });
-  }
-  return out.sort((a, b) => b.score - a.score);
-}
-
-function computeTargets(state: BarsState): Map<string, number> {
-  const sigs = signals();
-  const t = new Map<string, number>();
-  if (sigs.length === 0) return t;
-
-  const equity = Number(state.equity);
-  const brake = peakEquity > 0 && equity < BRAKE_AT * peakEquity ? 0.5 : 1;
-
-  // Core: 50% over trend-positive names weighted by positive score; if the
-  // whole board trends down, park the core in the defensive trio instead of
-  // chasing falling knives (core_floor behaviour).
-  const positive = sigs.filter((s) => s.trendUp && s.score > 0);
-  if (positive.length >= 3) {
-    const total = positive.reduce((a, s) => a + s.score, 0);
-    for (const s of positive) t.set(s.symbol, (CORE_W * s.score) / total);
-  } else if (positive.length > 0) {
-    // Thin breadth: half core into the leaders, half parked defensively.
-    const total = positive.reduce((a, s) => a + s.score, 0);
-    for (const s of positive) t.set(s.symbol, (CORE_W * 0.5 * s.score) / total);
-    for (const s of DEFENSIVE) t.set(s, (t.get(s) ?? 0) + (CORE_W * 0.5) / DEFENSIVE.length);
-  } else {
-    for (const s of DEFENSIVE) t.set(s, (CORE_W * 0.6) / DEFENSIVE.length);
-  }
-
-  // Sleeve: 45% to top-3 momentum, score-weighted, only if score > 0.
-  const top = sigs.slice(0, 3).filter((s) => s.score > 0);
-  if (top.length > 0) {
-    const total = top.reduce((a, s) => a + s.score, 0);
-    for (const s of top) t.set(s.symbol, (t.get(s.symbol) ?? 0) + (SLEEVE_W * s.score) / total);
-  }
-
-  // Cap each name at 25%; redistribute the clipped excess to uncapped names
-  // in score order so gross exposure is preserved where the cap allows.
-  for (let pass = 0; pass < 4; pass++) {
-    let excess = 0;
-    for (const [sym, w] of t) {
-      if (w > CAP_W) { excess += w - CAP_W; t.set(sym, CAP_W); }
+// Trim overweight holdings back toward target. The single strongest name is
+// exempt up to the cap, so a winning position is not sold down merely
+// because its target weight lagged its run.
+function collectSells(
+  state: BarsState,
+  equityNow: number,
+  champion: string | null,
+): OrderInput[] {
+  const sells: OrderInput[] = [];
+  for (const ticker of UNIVERSE) {
+    const holding = state.positions.get(ticker);
+    if (!holding || holding.qty <= 0n) continue;
+    const heldValue = Number(state.value(ticker, holding.qty));
+    const heldWeight = heldValue / equityNow;
+    let wantedWeight = desiredWeights.get(ticker) ?? 0;
+    if (ticker === champion) {
+      wantedWeight = Math.max(wantedWeight, Math.min(heldWeight, NAME_CAP));
     }
-    if (excess <= 1e-9) break;
-    const room = sigs.filter((s) => (t.get(s.symbol) ?? 0) < CAP_W - 1e-9 && s.score > 0);
-    if (room.length === 0) break;
-    const total = room.reduce((a, s) => a + s.score, 0);
-    for (const s of room) {
-      const add = Math.min((excess * s.score) / total, CAP_W - (t.get(s.symbol) ?? 0));
-      t.set(s.symbol, (t.get(s.symbol) ?? 0) + add);
-    }
+    const surplusWeight = heldWeight - wantedWeight;
+    if (surplusWeight < DRIFT_FLOOR) continue;
+    const surplusValue = surplusWeight * equityNow;
+    const sellQty =
+      (holding.qty * BigInt(Math.floor(surplusValue))) /
+      BigInt(Math.max(1, Math.floor(heldValue)));
+    if (sellQty <= 0n) continue;
+    sells.push({ side: 'sell', symbol: ticker, qty: sellQty, max_slippage_bps: SLIP_BPS });
   }
-
-  if (brake !== 1) for (const [sym, w] of t) t.set(sym, w * brake);
-  return t;
+  return sells;
 }
+
+// Top up underweight names, strongest first, spending only cash already on
+// hand (minus a small fee buffer) and never beyond the harness weight room.
+// Sale proceeds from this same reply cannot fund these buys, which is why
+// execution runs every bar even though targets refresh less often.
+function collectBuys(
+  state: BarsState,
+  equityNow: number,
+  ranked: RankedName[],
+  alreadyQueued: number,
+): OrderInput[] {
+  const buys: OrderInput[] = [];
+  let spendableCash = Number(state.cash);
+  for (const name of ranked) {
+    const wantedWeight = desiredWeights.get(name.ticker) ?? 0;
+    if (wantedWeight <= 0) continue;
+    const holding = state.positions.get(name.ticker);
+    const heldValue = holding ? Number(state.value(name.ticker, holding.qty)) : 0;
+    const shortfall = wantedWeight * equityNow - heldValue;
+    if (shortfall < DRIFT_FLOOR * equityNow) continue;
+    const roomUnits = Number(state.weightRoom(name.ticker));
+    const spend = Math.min(shortfall, roomUnits, spendableCash * 0.98);
+    if (spend < MIN_BUY_UNITS) continue;
+    buys.push({
+      side: 'buy',
+      symbol: name.ticker,
+      notional_quote_units: BigInt(Math.floor(spend)),
+      max_slippage_bps: SLIP_BPS,
+    });
+    spendableCash -= spend;
+    if (alreadyQueued + buys.length >= MAX_ORDERS) break;
+  }
+  return buys;
+}
+
+// ---- Main loop --------------------------------------------------------------
 
 await runBars({
   onBatch(state: BarsState): OrderInput[] {
-    // Record history first (warm-up bars included).
-    for (const symbol of SYMBOLS) {
-      const p = priceOf(state, symbol);
-      if (p === null || !(p > 0)) continue;
-      const h = closes.get(symbol) ?? [];
-      h.push(p);
-      if (h.length > 200) h.shift();
-      closes.set(symbol, h);
-    }
-    const equity = Number(state.equity);
-    if (equity > peakEquity) peakEquity = equity;
+    recordCloses(state);
+
+    const equityNow = Number(state.equity);
+    if (equityNow > equityPeak) equityPeak = equityNow;
     if (state.warmingUp) return [];
 
-    // Refresh targets every 6 bars; execute toward them every bar so sells
-    // from one bar can fund buys on the next (same-reply sells do not).
-    if (state.seq - lastTargetSeq >= REBALANCE_EVERY || targets.size === 0) {
-      targets = computeTargets(state);
-      lastTargetSeq = state.seq;
+    if (state.seq - weightsStampedAt >= REFRESH_BARS || desiredWeights.size === 0) {
+      desiredWeights = buildWeights(state);
+      weightsStampedAt = state.seq;
     }
-    if (targets.size === 0 || equity <= 0) return [];
+    if (desiredWeights.size === 0 || equityNow <= 0) return [];
 
-    const sigs = signals();
-    const leader = sigs.length > 0 && sigs[0]!.score > 0 ? sigs[0]!.symbol : null;
-    const orders: OrderInput[] = [];
-    let cashLeft = Number(state.cash);
+    const ranked = rankNames();
+    const champion =
+      ranked.length > 0 && ranked[0]!.strength > 0 ? ranked[0]!.ticker : null;
 
-    // Sells first: overweight names, except the momentum leader which is
-    // allowed to run up to the cap before being trimmed (winner let-run).
-    for (const symbol of SYMBOLS) {
-      const pos = state.positions.get(symbol);
-      if (!pos || pos.qty <= 0n) continue;
-      const heldValue = Number(state.value(symbol, pos.qty));
-      const heldW = heldValue / equity;
-      let targetW = targets.get(symbol) ?? 0;
-      if (symbol === leader) targetW = Math.max(targetW, Math.min(heldW, CAP_W));
-      const excessW = heldW - targetW;
-      if (excessW < MIN_DELTA_W) continue;
-      const sellValue = excessW * equity;
-      const qty = (pos.qty * BigInt(Math.floor(sellValue))) / BigInt(Math.max(1, Math.floor(heldValue)));
-      if (qty <= 0n) continue;
-      orders.push({ side: 'sell', symbol, qty, max_slippage_bps: SLIPPAGE_BPS });
-    }
-
-    // Buys: underweight names in momentum order, bounded by cash on hand
-    // (keep a small buffer for fees) and by the harness weight room.
-    for (const s of sigs) {
-      const targetW = targets.get(s.symbol) ?? 0;
-      if (targetW <= 0) continue;
-      const pos = state.positions.get(s.symbol);
-      const heldValue = pos ? Number(state.value(s.symbol, pos.qty)) : 0;
-      const deficit = targetW * equity - heldValue;
-      if (deficit < MIN_DELTA_W * equity) continue;
-      const room = Number(state.weightRoom(s.symbol));
-      const spend = Math.min(deficit, room, cashLeft * 0.98);
-      if (spend < 1_000_000) continue; // min notional $1 in quote units
-      orders.push({
-        side: 'buy',
-        symbol: s.symbol,
-        notional_quote_units: BigInt(Math.floor(spend)),
-        max_slippage_bps: SLIPPAGE_BPS,
-      });
-      cashLeft -= spend;
-      if (orders.length >= 16) break;
-    }
-    return orders.slice(0, 16);
+    const sells = collectSells(state, equityNow, champion);
+    const buys = collectBuys(state, equityNow, ranked, sells.length);
+    return [...sells, ...buys].slice(0, MAX_ORDERS);
   },
 });
