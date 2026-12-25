@@ -1,13 +1,25 @@
 // Solana 1H paper-trading bot, R7 design: a broad core plus a momentum sleeve.
 // makefun anchor 1ab02ca7a125b1ff91b03f95a4868056cc1f4e91 round 35124220
 //
-// Allocation sketch, chosen by walk-forward work on hourly bars:
-//   half the book is a core spread across names in an uptrend, another
-//   forty-five percent chases the three strongest momentum readings, no
-//   single name may exceed a quarter of equity, target weights refresh
-//   every six bars, drift smaller than three percent is left alone, the
-//   leading name is allowed to run up to its cap, and gross exposure is
-//   cut in half once equity slips under eighty-eight percent of its peak.
+// Strategy in one view (parameters chosen by walk-forward work on hourly
+// bars; see the constants below for the exact values):
+//   * Core (CORE_SHARE = 50% of equity): spread by strength across every
+//     name that is both rising (EMA12 above EMA48) and positively scored.
+//     Thin breadth parks part or all of a reduced core in the defensive
+//     trio (SOL / WETH / JITOSOL) instead of buying a falling board.
+//   * Sleeve (SLEEVE_SHARE = 45%): layered on top of the core, concentrated
+//     in the three strongest positive momentum readings, also spread by
+//     strength — so a leader held by both core and sleeve gets the largest
+//     target, while the remaining ~5% stays as a cash/fee buffer.
+//   * Cap (NAME_CAP = 25% per name): any target above the cap is clipped
+//     and the excess recycled to positive names with headroom; whatever
+//     cannot be placed stays in cash rather than breaching the cap.
+//   * Brake (BRAKE_TRIGGER = 88% of peak equity): once equity slips under
+//     that line, every target weight is halved, cutting gross exposure
+//     until the book recovers — a drawdown guard, not a stop-out.
+// Targets refresh every six bars (REFRESH_BARS), drift smaller than three
+// percent (DRIFT_FLOOR) is left alone to avoid churn, and the single
+// leading name is allowed to run up to its cap without being trimmed.
 // Ranking blends an EMA12/EMA48 trend gate with 6/12/24-hour log returns.
 // The bot is fully deterministic: it reads neither clock nor environment
 // and uses no randomness anywhere.
@@ -146,7 +158,13 @@ function enforceCap(weights: Map<string, number>, ranked: RankedName[]): void {
 // and half parks defensively; with none, a reduced core parks defensively
 // rather than buying into a falling board. The sleeve then layers onto the
 // three strongest positive names. Finally the cap is enforced and, when the
-// drawdown brake is engaged, every weight is halved.
+// drawdown brake is engaged (equity below BRAKE_TRIGGER of its running
+// peak), every weight is halved in one step: relative ranking is preserved,
+// only gross exposure shrinks, so the rebalance that follows sells roughly
+// half of each overweight name (subject to the drift floor) and buys stop
+// until targets are refreshed above the trigger again. The brake is checked
+// only when targets refresh, not intra-refresh, which keeps it from
+// whipsawing on a single noisy bar.
 function buildWeights(state: BarsState): Map<string, number> {
   const ranked = rankNames();
   const weights = new Map<string, number>();
